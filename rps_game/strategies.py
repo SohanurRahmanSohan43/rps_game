@@ -11,7 +11,7 @@ from typing import Protocol, Sequence
 
 from .engine import MOVES, Move
 
-DIFFICULTIES = ("easy", "normal", "hard")
+DIFFICULTIES = ("easy", "normal", "hard", "oracle")
 
 
 class Strategy(Protocol):
@@ -112,4 +112,7 @@ def create_strategy(difficulty: str, rng: random.Random | None = None) -> Strate
         return AdaptiveStrategy(randomness=0.4, window=12, rng=rng)
     if difficulty == "hard":
         return PatternStrategy(randomness=0.15, rng=rng)
+    if difficulty == "oracle":
+        from .oracle import OracleStrategy
+        return OracleStrategy(rng=rng)
     raise ValueError(f"unknown difficulty: {difficulty!r}")

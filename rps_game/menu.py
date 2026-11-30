@@ -33,6 +33,7 @@ DIFFICULTIES = [
     Option("Easy", "easy", "The computer throws completely at random"),
     Option("Normal", "normal", "The computer counters your favourite moves"),
     Option("Hard", "hard", "The computer reads your patterns"),
+    Option("Oracle", "oracle", "A council of models that learns how you play"),
 ]
 ROUNDS = [
     Option("Unlimited rounds", "unlimited", "Keep playing until you quit"),

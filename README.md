@@ -70,14 +70,18 @@ way to share a room code and passkey (a chat message is fine).
   scoreboard (your connection's round-trip time is shown in the title). When the game ends you can
   *Play again*, which needs both players to agree and reuses the connection, so there is no new
   passkey to enter, or return to the menu.
-- **Chat.** Press `/` to open chat while you choose, wait, or look at the results: type, press
-  Enter to send, and `/` on an empty line (or Esc) to go back. A `/` anywhere else in a message is
-  just a slash, so "1/2" and links work. The round screen shows the newest message and how many are
-  new, and `m` mutes your opponent's messages for the match. Game keys do nothing while you type,
-  so "rps" won't throw a move. In `--plain` mode, type `/message` at the move prompt to send,
-  `/` on its own to read recent messages, and `/mute` to hide them; new messages print before each
-  prompt. Messages are single-line, up to 200 characters, kept only in memory for the match, and
-  limited to a few per second. Turn chat off entirely under **Stats & settings**.
+- **Chat.** Press `/` to open a chat panel on the right of the screen: type, press Enter to send.
+  The game keeps running beside it, so you still see "Bob has locked in", the reveal and the score
+  while you talk. `Esc` stops typing but leaves the panel open (game keys work again, so you can
+  keep playing and reading); `/` on an empty line, or `Esc` again, closes it. A `/` anywhere else in
+  a message is just a slash, so "1/2" and links work. The panel shows the newest messages (at most
+  10, each cut to three lines so one long message can't push the rest out) and never covers the
+  game: it needs a terminal at least 75 columns wide, and on narrower ones `/` opens a full-screen
+  chat instead. While the panel is closed, the screen shows the newest message and how many are new.
+  `m` mutes your opponent's messages for the match. In `--plain` mode, type `/message` at the move
+  prompt to send, `/` on its own to read recent messages, and `/mute` to hide them; new messages
+  print before each prompt. Messages are single-line, up to 200 characters, kept only in memory for
+  the match, and limited to a few per second. Turn chat off entirely under **Stats & settings**.
 - **Leaving is a forfeit.** Quitting (you are asked to confirm), closing the program, losing your
   connection for 30 seconds or taking more than two minutes to choose counts as a win for the other
   player.
@@ -129,6 +133,9 @@ also type the full word. Set `NO_COLOR=1` to disable colour.
 - **normal**: counters your most frequent recent move most of the time.
 - **hard**: reads sequences in your play (e.g. "after paper you usually throw
   scissors", or R-P-S cycles) and counters the prediction, with a little randomness.
+- **oracle**: a council of models that learns *how you play*: what you throw after your own last
+  throws, after its throws, how you react to winning or losing, and what followed the last time
+  the game looked like this. Any habit gets found; against a truly random player it can only draw.
 
 ## Development
 

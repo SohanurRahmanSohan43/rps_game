@@ -23,6 +23,7 @@ from rich.align import Align
 from rich.cells import cell_len, set_cell_size
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
+from rich.panel import Panel
 from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
@@ -40,6 +41,12 @@ SCOREBOARD_BIG_MIN_ROWS = 27                 # below this the heading is one pla
 HOLD_REVEAL = 1.0                           # seconds the revealed hands stay up
 HOLD_SCORE = 0.9                            # seconds the updated score stays up
 
+CHAT_PANEL_MAX = 34                         # widest the chat panel gets
+CHAT_PANEL_MIN = 24                         # narrowest worth drawing; below this, full-screen chat
+CHAT_PANEL_MESSAGES = 10                    # newest messages considered for the panel
+CHAT_MESSAGE_LINES = 3                      # one message never takes more rows than this
+NARROW_GAME_COLUMNS = 62                    # below this the game screen uses shorter wording
+CHAT_OFF_TEXT = "Chat is turned off. Turn it on under Stats & settings in the main menu."
 PLAYER_STYLE = "bold cyan"
 CPU_STYLE = "bold magenta"
 QUIT_WORDS = {"q", "quit", "exit"}
@@ -111,6 +118,16 @@ class Option:
     tag: str = ""          # shown after the label, e.g. "coming soon"
 
 
+@dataclass
+class _ChatState:
+    """Where the chat panel is: shown or not, and whether keys currently type into it."""
+
+    visible: bool = False
+    typing: bool = False
+    text: str = ""
+    notice: str = ""
+
+
 @dataclass(frozen=True)
 class _Board:
     """What the scoreboard shows. A snapshot, so we can show the *old* score
@@ -126,6 +143,7 @@ class _Board:
 @dataclass
 class _View:
     title: str = ""
+    title_short: str = ""
     left_art: Sequence[str] = art.FIST_RIGHT
     right_art: Sequence[str] = art.FIST_LEFT
     left_move: str = "?"
@@ -275,7 +293,9 @@ class GameUI:
         self._board_text: Optional[str] = None
         self._wait_text = ""
         self._chat = None                  # the opponent's chat port, online play only
-        self._chat_shown: Optional[str] = None
+        self._chat_disabled = False        # online, but the player turned chat off
+        self._cp = _ChatState()            # the side panel's state (online play only)
+        self._chat_sig: Optional[str] = None
         self.you = Seat("You", Side.LEFT)
         self.opponent = Seat("Computer", Side.RIGHT)
 
@@ -293,7 +313,7 @@ class GameUI:
     def _art_on(self) -> bool:
         return (
             not self.plain
-            and self.console.width >= MIN_ART_COLUMNS
+            and self._game_width() >= MIN_ART_COLUMNS
             and self.console.height >= MIN_ART_ROWS
         )
 
@@ -402,7 +422,7 @@ class GameUI:
             _line(),
             _line(hint, "dim"),
         ]
-        return self._vcenter(parts)
+        return self._compose(parts)
 
     def _choose_rich(self, title, options, crumbs, back_label, start=0, header=(),
                      idle=None) -> Optional[str]:
@@ -426,13 +446,16 @@ class GameUI:
                 key = terminal.read_key(timeout=0.3) if idle is not None else terminal.read_key()
                 if key is None:                     # nothing pressed: just refresh the status
                     continue
-                if key == "/" and self._chat_active():
-                    live.stop()
-                    self._chat_screen()
-                    self._clear()
-                    live = Live(console=self.console, auto_refresh=False)
-                    live.start()
-                    continue
+                if self._chat_active():
+                    if key == "/" and not self._panel_possible() and not self._cp.typing:
+                        live.stop()                  # too narrow for a panel: full-screen chat
+                        self._chat_screen()
+                        self._clear()
+                        live = Live(console=self.console, auto_refresh=False)
+                        live.start()
+                        continue
+                    if self._chat_key(key):
+                        continue
                 notice = ""
                 select = key in (terminal.KEY_ENTER, terminal.KEY_RIGHT, " ")
                 if key in (terminal.KEY_UP, "k"):
@@ -657,9 +680,12 @@ class GameUI:
 
     # -- chat ----------------------------------------------------------------
 
-    def set_chat(self, port) -> None:
-        """Attach the other player's chat (online play), or detach it with None."""
+    def set_chat(self, port, *, disabled: bool = False) -> None:
+        """Attach the other player's chat (online play), or detach it with None.
+        ``disabled`` says chat exists but is switched off, so "/" can explain itself."""
         self._chat = port
+        self._chat_disabled = bool(disabled and port is None)
+        self._cp = _ChatState()
 
     def _chat_active(self) -> bool:
         return self._chat is not None and bool(getattr(self._chat, "chat_enabled", False))
@@ -669,6 +695,145 @@ class GameUI:
             return text
         dots = "..." if self.ascii_only else "\u2026"
         return set_cell_size(text, max(1, width - len(dots))).rstrip() + dots
+
+    # -- the chat side panel -------------------------------------------------
+
+    def _panel_possible(self) -> bool:
+        """Is the terminal wide enough to keep the arena *and* a chat panel beside it?"""
+        return self.console.width - MIN_ART_COLUMNS - 1 >= CHAT_PANEL_MIN
+
+    def _panel_width(self) -> int:
+        """Columns the panel takes right now (0 when hidden or it can't fit)."""
+        if not (self._chat_active() and self._cp.visible and self._panel_possible()):
+            return 0
+        return min(CHAT_PANEL_MAX, self.console.width - MIN_ART_COLUMNS - 1)
+
+    def _game_width(self) -> int:
+        """Columns left for the game itself."""
+        pw = self._panel_width()
+        return self.console.width - (pw + 1) if pw else self.console.width
+
+    def _compose(self, parts: Sequence[RenderableType]) -> Group:
+        """Centre ``parts`` on the screen, with the chat panel on the right if it is showing.
+        The panel is exactly as tall as the game, so opening it never moves the game."""
+        pw = self._panel_width()
+        if not pw:
+            return self._vcenter(parts)
+        left_w = self.console.width - pw - 1
+        left = Group(*parts)
+        height = len(self.console.render_lines(left, self.console.options.update(width=left_w),
+                                               pad=False))
+        grid = Table.grid(padding=0)
+        grid.add_column(width=left_w)
+        grid.add_column(width=1)
+        grid.add_column(width=pw)
+        grid.add_row(left, "", self._chat_panel(pw, height))
+        top = max(0, (self.console.height - height - 1) // 2)
+        return Group(*[_line()] * top, grid)
+
+    def _chat_key(self, key: str) -> bool:
+        """Offer a key to the chat. Returns True if chat used it.
+
+        ``/`` opens the panel and starts typing; while typing every key goes into the
+        message (Enter sends, ``/`` on an empty line closes the panel, Esc stops typing
+        but leaves the panel up so you can keep watching). Not typing, Esc hides it."""
+        port, cp = self._chat, self._cp
+        if cp.typing:
+            cp.notice = ""
+            if key == "/" and not cp.text.strip():
+                cp.visible = cp.typing = False
+                cp.text = ""
+            elif key == terminal.KEY_ESC:
+                cp.typing = False
+            elif key == terminal.KEY_ENTER:
+                if cp.text.strip():
+                    error = port.send_chat(cp.text)
+                    if error:
+                        cp.notice = error
+                    else:
+                        cp.text = ""
+            elif key == terminal.KEY_BACKSPACE:
+                cp.text = cp.text[:-1]
+            elif key == "\x15":                                  # Ctrl-U clears the line
+                cp.text = ""
+            elif len(key) == 1 and (key.isprintable() or key in "\u200c\u200d"):
+                if len(cp.text) >= MAX_CHAT_CHARS:
+                    cp.notice = f"That is the maximum length ({MAX_CHAT_CHARS})."
+                else:
+                    cp.text += key
+            return True
+        if key == "/":
+            if self._panel_possible():
+                cp.visible = cp.typing = True
+                port.chat_mark_read()
+            else:
+                self._open_chat()                                 # too narrow for a panel
+            return True
+        if key == terminal.KEY_ESC and cp.visible:
+            cp.visible = False
+            return True
+        return False
+
+    def _chat_sync(self) -> None:
+        """Redraw the round screen if anything chat shows has changed."""
+        if not self._chat_active() or self._live is None:
+            return
+        port, cp = self._chat, self._cp
+        showing = self._panel_width() > 0
+        if showing:
+            port.chat_mark_read()
+        preview = None if showing else self._chat_text()
+        lines = tuple((l.sender, l.text) for l in port.chat_lines(CHAT_PANEL_MESSAGES))
+        sig = (showing, preview.plain if preview else None, cp.typing, cp.text, cp.notice,
+               port.chat_muted, lines if showing else None, self.console.size)
+        if sig != self._chat_sig:
+            self._chat_sig = sig
+            self._draw(chat=preview)
+
+    def _panel_rows(self, line, port, inner: int) -> list[Text]:
+        if line.sender == "me":
+            row = Text.assemble(("You", "bold cyan"), ": ", line.text)
+        elif line.sender == "them":
+            row = Text.assemble((port.name, "bold magenta"), ": ", line.text)
+        else:
+            row = Text(line.text, style="dim italic")
+        wrapped = row.wrap(self.console, inner, overflow="fold")
+        rows = list(wrapped[:CHAT_MESSAGE_LINES])
+        if len(wrapped) > CHAT_MESSAGE_LINES:                     # a long message is cut, not allowed to push others out
+            last = rows[-1].copy()
+            last.truncate(inner - 3, overflow="crop")
+            last.append("..." if self.ascii_only else "\u2026")
+            rows[-1] = last
+        return rows
+
+    def _chat_panel(self, width: int, height: int) -> Panel:
+        port, cp = self._chat, self._cp
+        inner = max(8, width - 4)
+        budget = max(2, height - 5)                               # borders, spacer, input and hint rows
+        shown: list[Text] = []
+        used = 0
+        for line in reversed(port.chat_lines(CHAT_PANEL_MESSAGES)):   # newest first until full
+            rows = self._panel_rows(line, port, inner)
+            if used + len(rows) > budget:
+                break
+            shown = rows + shown
+            used += len(rows)
+        history: list[RenderableType] = [Text("")] * (budget - used) + shown
+        if cp.typing:
+            tail = cp.text[-(inner - 3):]
+            entry = Text("> " + tail + "_", style="bold cyan", no_wrap=True, overflow="crop")
+            hint = "Enter send  Esc stop  / close"
+        else:
+            entry = Text("/ to type", style="dim")
+            hint = "Esc hide   m mute"
+        notice = cp.notice
+        if not notice and getattr(port, "error", None) is not None:
+            notice = f"{port.name} has left the game."
+        footer = Text(notice or hint, style="yellow" if notice else "dim",
+                      no_wrap=True, overflow="ellipsis")
+        title = "Chat" + ("  (muted)" if port.chat_muted else "")
+        return Panel(Group(*history, Text(""), entry, footer), title=title, box=self._box(),
+                     width=width, height=height, padding=(0, 1))
 
     def _chat_text(self, *, menu: bool = False, used: int = 0) -> Text:
         """The one-line chat preview: newest message, unread count and the key to open chat."""
@@ -691,6 +856,7 @@ class GameUI:
         was_live = self._live is not None
         self.end_round()
         self._chat_screen()
+        self._wait_text, self._chat_sig = "", None               # whatever was drawn must be redrawn
         if was_live:
             self._clear()
             self._live = Live(console=self.console, auto_refresh=False)
@@ -776,6 +942,9 @@ class GameUI:
     def _plain_chat_command(self, raw: str) -> bool:
         """Handle a line starting with "/". Returns True if it was a chat command."""
         raw = raw.strip()
+        if raw.startswith("/") and self._chat_disabled:
+            self._say(CHAT_OFF_TEXT, "yellow")
+            return True
         if not raw.startswith("/") or not self._chat_active():
             return False
         body, port = raw[1:].strip(), self._chat
@@ -802,23 +971,25 @@ class GameUI:
         number = len(match.rounds) + 1
         of = f" of {match.max_rounds}" if match.max_rounds else ""
         self._wait_text = ""                           # a new round may need the same waiting text again
-        self._chat_shown = None
+        self._chat_sig = None
         if self.plain:
             self._say()
             self._say(f"Round {number}{of}", "bold")
             return
         self._board = self._snapshot(match, session)
+        title_parts = [
+            "ROCK PAPER SCISSORS",
+            f"{self.opponent.name}: {difficulty}" if difficulty else f"vs {self.opponent.name}",
+            f"Round {number}{of}",
+            *([note] if note else []),
+        ]
         self._view = _View(
-            title="   |   ".join([
-                "ROCK PAPER SCISSORS",
-                f"{self.opponent.name}: {difficulty}" if difficulty else f"vs {self.opponent.name}",
-                f"Round {number}{of}",
-                *([note] if note else []),
-            ]),
+            title="   |   ".join(title_parts),
+            title_short="  |  ".join(["RPS", *title_parts[1:]]),
             caption=_line("Your move!", "dim"),
             prompt=self._choices_prompt(chat=self._chat_active()),
             board=self._board,
-            chat=self._chat_text() if self._chat_active() else None,
+            chat=self._chat_text() if self._chat_active() and not self._panel_width() else None,
         )
         self._clear()
         self._live = Live(console=self.console, auto_refresh=False)
@@ -840,22 +1011,21 @@ class GameUI:
             hint = "Press q to leave (you forfeit the game)"
             self._draw(prompt=_line(text, "bold"),
                        notice=_line(("/ chat   " if chat else "") + hint, "dim"))
-        if chat:
-            line = self._chat_text()
-            if line.plain != self._chat_shown:
-                self._chat_shown = line.plain
-                self._draw(chat=line)
-        key = terminal.read_key(timeout=0) if self._interactive() else None
-        if key == "/" and chat:
-            self._open_chat()
-            self._wait_text, self._chat_shown = "", None     # the screen was rebuilt: draw it all again
-        elif key and key.lower() == "m" and chat:
-            self._toggle_mute()
-            self._chat_shown = None
-        elif key and (key.lower() == "q" or key == terminal.KEY_ESC):
-            if not leave_prompt or self._confirm_leave(leave_prompt):
-                return False
-            self._wait_text = ""                     # screen was rebuilt: draw the text again
+        if self._interactive():
+            while True:                              # use every waiting key, so typing never lags
+                key = terminal.read_key(timeout=0)
+                if key is None:
+                    break
+                if chat and self._chat_key(key):
+                    continue
+                if chat and key.lower() == "m":
+                    self._toggle_mute()
+                    self._chat_sig = None
+                elif key.lower() == "q" or key == terminal.KEY_ESC:
+                    if not leave_prompt or self._confirm_leave(leave_prompt):
+                        return False
+                    self._wait_text, self._chat_sig = "", None   # the screen was rebuilt
+        self._chat_sync()
         return True
 
     def end_round(self) -> None:
@@ -897,12 +1067,11 @@ class GameUI:
     @staticmethod
     def _choices_prompt(chat: bool = False) -> Text:
         return Text.assemble(
-            "Choose: ",
-            "[", ("r", "bold"), "]ock   ",
-            "[", ("p", "bold"), "]aper   ",
-            "[", ("s", "bold"), "]cissors   ",
+            "[", ("r", "bold"), "]ock  ",
+            "[", ("p", "bold"), "]aper  ",
+            "[", ("s", "bold"), "]cissors  ",
             "[", ("q", "bold"), "]uit",
-            *(["   [", ("/", "bold"), "] chat"] if chat else []),
+            *(["  [", ("/", "bold"), "] chat"] if chat else []),
             justify="center",
         )
 
@@ -927,23 +1096,22 @@ class GameUI:
                 if status != last:
                     last = status
                     self._draw(notice=_line(status, "dim"))
-                if self._chat_active():
-                    line = self._chat_text()
-                    if line.plain != self._chat_shown:
-                        self._chat_shown = line.plain
-                        self._draw(chat=line)
+                self._chat_sync()
                 key = terminal.read_key(timeout=0.25)
                 if key is None:
                     continue
             else:
                 key = terminal.read_key()
-            if key == "/" and self._chat_active():
-                self._open_chat()
-                last, self._chat_shown = None, None   # the round screen was rebuilt
+            if self._chat_active() and self._chat_key(key):
+                last = None                          # chat used the key (it may have rebuilt the screen)
+                continue
+            if key == "/" and self._chat_disabled:
+                self._draw(notice=_line(CHAT_OFF_TEXT, "yellow"))
+                last = None
                 continue
             if key.lower() == "m" and self._chat_active():
                 self._toggle_mute()
-                self._chat_shown = None
+                self._chat_sig = None
                 continue
             if key.lower() == "q":
                 if leave_prompt and not self._confirm_leave(leave_prompt):
@@ -968,7 +1136,9 @@ class GameUI:
         self._live.update(self._render(self._view), refresh=True)
 
     def _render(self, v: _View) -> Group:
-        parts: list[RenderableType] = [_line(v.title, "bold"), _line()]
+        narrow = self._game_width() < NARROW_GAME_COLUMNS
+        title = v.title_short if narrow and v.title_short else v.title
+        parts: list[RenderableType] = [_line(title, "bold"), _line()]
         if self._art_on():
             parts += self._arena(v)
         else:
@@ -985,14 +1155,14 @@ class GameUI:
             parts += self._scoreboard_heading(SCOREBOARD_BIG_MIN_ROWS)
             parts.append(Align.center(self._board_table(v.board)))
         parts += [_line(), v.prompt, v.notice]
-        if v.chat is not None:
-            parts.append(v.chat)
-        return self._vcenter(parts)
+        if v.chat is not None:                                    # the panel replaces the one-liner,
+            parts.append(_line() if self._panel_width() else v.chat)   # but its row stays: no jumping
+        return self._compose(parts)
 
     def _arena(self, v: _View) -> list[RenderableType]:
         w = art.WIDTH
         gap = GAP + 2 * v.spread
-        pad = " " * max(0, (self.console.width - (2 * w + gap)) // 2)
+        pad = " " * max(0, (self._game_width() - (2 * w + gap)) // 2)
         left_seat, right_seat = self._seats_by_side()
         header = Text.assemble(
             pad, (center_cells(left_seat.name.upper(), w), "bold"), " " * gap,
@@ -1046,11 +1216,14 @@ class GameUI:
         table.add_column("Wins", style="green", justify="center", min_width=6)
         table.add_column("Losses", style="red", justify="center", min_width=6)
         table.add_column("Draws", style="yellow", justify="center", min_width=6)
-        table.add_column("Win streak", justify="center", min_width=10)
+        narrow = self._game_width() < NARROW_GAME_COLUMNS
+        table.add_column("Streak" if narrow else "Win streak", justify="center",
+                         min_width=6 if narrow else 10)
         row = [str(b.session.wins), str(b.session.losses),
                str(b.session.draws), str(b.session.streak)]
         if b.match is not None:
-            table.add_column(f"Match (first to {b.needed})", justify="center")
+            table.add_column(f"First to {b.needed}" if narrow else f"Match (first to {b.needed})",
+                             justify="center")
             row.append(f"{b.match.wins} - {b.match.losses}")
         if b.max_rounds is not None:
             table.add_column("Round", justify="center", min_width=7)
@@ -1059,7 +1232,7 @@ class GameUI:
         return table
 
     def _max_spread(self) -> int:
-        room = (self.console.width - 2 * art.WIDTH - GAP) // 2 - 1
+        room = (self._game_width() - 2 * art.WIDTH - GAP) // 2 - 1
         return max(0, min(12, room))
 
     # -- showing a round ---------------------------------------------------

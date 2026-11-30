@@ -333,3 +333,11 @@ def test_scoreboard_heading_sits_above_the_table():
 def test_plain_mode_has_no_art_heading(monkeypatch, capsys):
     out = _play_plain_session(monkeypatch, capsys)
     assert _figlet_first_row() not in out
+
+
+def test_version_output_identifies_the_online_protocol(capsys):
+    from rps_game.net.config import PROTOCOL_VERSION
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["--version"])
+    out = capsys.readouterr().out
+    assert f"online protocol {PROTOCOL_VERSION}" in out and "chat" in out

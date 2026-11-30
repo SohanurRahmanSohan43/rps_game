@@ -287,7 +287,7 @@ class NetworkOpponent:
                     deadline = min(hard_cap, max(deadline, self._last_chat_at + timeout))
                 if self._clock() >= deadline:
                     raise Timeout(what)
-                self._cv.wait(0.2)
+                self._cv.wait(0.05 if self.on_wait is not None else 0.2)
             hook = self.on_wait
             if hook is not None and not hook(text):
                 raise Cancelled()

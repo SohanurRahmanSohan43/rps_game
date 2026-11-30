@@ -96,6 +96,18 @@ def round_screen(monkeypatch, keys, chat=None, polled=(), width=100, height=30):
     return ui, out
 
 
+def render_text(ui, renderable, width=None):
+    """Render any rich renderable the way the UI's console would, as plain text."""
+    width = width or ui.console.width
+    console = Console(file=io.StringIO(), width=width, force_terminal=False, record=True)
+    console.print(renderable)
+    return console.export_text()
+
+
+def panel_text(ui, width, height):
+    return render_text(ui, ui._chat_panel(width, height), width)
+
+
 def spy(ui, name):
     """Record the arguments a UI method is called with."""
     calls, real = [], getattr(ui, name)
@@ -177,8 +189,8 @@ def test_the_two_hundred_character_limit_is_enforced_while_typing(monkeypatch):
     chat = FakeChat()
     ui, _ = round_screen(monkeypatch, ["/", *("x" * 205), ENTER, "/", "r"], chat)
     notices = []
-    real = ui._chat_view
-    ui._chat_view = lambda text, notice: notices.append(notice) or real(text, notice)
+    real = ui._chat_panel
+    ui._chat_panel = lambda w, h: notices.append(ui._cp.notice) or real(w, h)
     ask(ui)
     assert chat.sent == ["x" * 200]
     assert any("maximum length (200)" in n for n in notices)
@@ -190,8 +202,8 @@ def test_a_refused_message_shows_the_reason_and_stays_in_the_box(monkeypatch):
     # the refused text stays in the box, so a "/" would now be a literal slash: leave with Esc
     ui, _ = round_screen(monkeypatch, ["/", "h", "i", ENTER, ESC, "r"], chat)
     notices = []
-    real = ui._chat_view
-    ui._chat_view = lambda text, notice: notices.append((text, notice)) or real(text, notice)
+    real = ui._chat_panel
+    ui._chat_panel = lambda w, h: notices.append((ui._cp.text, ui._cp.notice)) or real(w, h)
     ask(ui)
     assert ("hi", "You're sending messages too quickly. Wait a moment.") in notices
 
@@ -207,9 +219,10 @@ def test_the_game_state_is_not_lost_after_chatting(monkeypatch):
     chat = FakeChat()
     ui, out = round_screen(monkeypatch, ["/", "h", ENTER, "/", "r"], chat)
     ask(ui)
-    assert ui._live is not None                                # the round screen was put back
+    assert ui._live is not None                                # the round screen is still there
     ui.end_round()
-    assert "Choose:" in out.getvalue() and "[/] chat" in out.getvalue()
+    text = out.getvalue()
+    assert "You chose rock." in text and "Press / to chat" in text   # the prompt became the confirmation
 
 
 # ================================================================== preview, unread, mute
@@ -276,12 +289,11 @@ def test_a_long_message_is_cut_to_fit_the_preview_line(monkeypatch):
     assert len(line) <= 80 and "\u2026" in line and "(1 new)" in line
 
 
-def test_the_opponent_leaving_is_visible_in_the_chat_screen(monkeypatch):
+def test_the_opponent_leaving_is_visible_in_the_chat_panel(monkeypatch):
     chat = FakeChat()
     chat.error = NetError("gone")
-    ui, out = round_screen(monkeypatch, ["/", "/", "r"], chat)
-    ask(ui)
-    assert "Bob has left the game." in out.getvalue()
+    ui, _ = round_screen(monkeypatch, [], chat)
+    assert "Bob has left the game." in panel_text(ui, 32, 18)
 
 
 # ================================================================== chat on/off
@@ -307,11 +319,10 @@ def test_single_player_screens_are_unchanged(monkeypatch):
 
 def test_slash_opens_chat_while_waiting_for_the_opponent(monkeypatch):
     chat = FakeChat()
-    keys = ["h", "i", ENTER, "/"]                              # typed inside chat
-    ui, _ = round_screen(monkeypatch, keys, chat, polled=["/"])
+    ui, _ = round_screen(monkeypatch, [], chat, polled=["/", "h", "i", ENTER, "/"])
     assert ui.opponent_wait("Waiting for Bob to lock in...", "Leave?") is True
-    assert chat.sent == ["hi"]
-    assert ui._live is not None                                # back on the round screen
+    assert chat.sent == ["hi"]                                 # all five keys used in ONE call
+    assert not ui._cp.visible and ui._live is not None         # panel closed, round screen intact
 
 
 def test_m_mutes_while_waiting(monkeypatch):
@@ -517,12 +528,13 @@ def test_chat_off_in_settings_means_no_chat_during_the_game(monkeypatch, capsys)
     ui = GameUI(plain=True)
     attached = []
     real = ui.set_chat
-    ui.set_chat = lambda port: attached.append(port) or real(port)
+    ui.set_chat = lambda port, **kw: attached.append(port) or real(port, **kw)
     play_dual(ui, host_setup(), host, run_game=cli.run_game, **SLOW)
     t.join(10)
     out = capsys.readouterr().out
     assert attached[0] is None and "Bob: hello" not in out and "Chat: type" not in out
-    assert "not a valid move" in out                           # "/hi" is just bad input without chat
+    assert "Chat is turned off" in out                         # "/hi" explains itself, not "invalid move"
+    assert "not a valid move" not in out
     assert [l for l in seen if l.sender == "them"] == []
 
 
@@ -576,3 +588,284 @@ def test_a_line_of_only_spaces_counts_as_empty_for_the_leave_slash(monkeypatch):
     chat = FakeChat()
     ui, _ = round_screen(monkeypatch, ["/", " ", " ", "/", "r"], chat)
     assert ask(ui) is R and chat.sent == []
+
+
+def test_slash_explains_itself_when_chat_is_turned_off_rich(monkeypatch):
+    ui, out = round_screen(monkeypatch, ["/", "r"], chat=None)
+    ui.set_chat(None, disabled=True)
+    notices = []
+    real = ui._draw
+    ui._draw = lambda **kw: (notices.append(kw["notice"].plain) if "notice" in kw else None, real(**kw))[1]
+    assert ask(ui) is R
+    assert any("Chat is turned off" in n for n in notices)
+    assert not any("is not a move" in n for n in notices)
+
+
+def test_slash_explains_itself_when_chat_is_turned_off_plain(monkeypatch, capsys):
+    feed(monkeypatch, ["/hello", "r"])
+    ui = GameUI(plain=True)
+    ui.set_chat(None, disabled=True)
+    assert ui.ask_move() is R
+    out = capsys.readouterr().out
+    assert "Chat is turned off" in out and "not a valid move" not in out
+
+
+def test_detaching_chat_clears_the_disabled_flag():
+    ui = GameUI(plain=True)
+    ui.set_chat(None, disabled=True)
+    ui.set_chat(None)
+    assert ui._chat_disabled is False
+
+
+# ================================================================== the side panel
+
+def lines_of(text):
+    return text.splitlines()
+
+
+def test_slash_opens_the_panel_beside_the_game_and_the_game_stays_visible(monkeypatch):
+    chat = FakeChat()
+    chat.incoming("good luck")
+    ui, out = round_screen(monkeypatch, ["/", "h", "i", ENTER, ESC, "r"], chat)   # Esc: stop typing, keep open
+    assert ask(ui) is R
+    ui.end_round()
+    lines = lines_of(out.getvalue())
+    header = next(l for l in lines if "YOU" in l and "COMPUTER" in l)
+    assert "\u2502" in header[header.index("COMPUTER"):]       # the panel's border is on the same row
+    text = out.getvalue()
+    assert "Chat" in text and "Bob: good luck" in text and "You: hi" in text
+    assert "You chose rock." in text                              # the game screen kept updating
+
+
+def test_the_panel_fits_the_81_column_terminal_with_the_arena_intact(monkeypatch):
+    chat = FakeChat()
+    chat.incoming("hello")
+    ui, out = round_screen(monkeypatch, ["/", ESC, "r"], chat, width=81, height=39)
+    ask(ui)
+    ui.end_round()
+    text = out.getvalue()
+    assert max(len(l) for l in lines_of(text)) <= 81
+    assert "YOU" in text and "COMPUTER" in text and "Chat" in text
+    assert ui._art_on()                                           # the hands art is still drawn
+    assert ui._game_width() >= 50
+
+
+def test_a_lot_of_players_at_100_columns_get_the_widest_panel(monkeypatch):
+    ui, _ = round_screen(monkeypatch, [], FakeChat(), width=100)
+    ui._cp.visible = True
+    assert ui._panel_width() == 34 and ui._game_width() == 100 - 35
+
+
+def test_the_panel_is_hidden_until_you_press_slash(monkeypatch):
+    chat = FakeChat()
+    chat.incoming("psst")
+    ui, out = round_screen(monkeypatch, ["r"], chat)
+    ask(ui)
+    ui.end_round()
+    text = out.getvalue()
+    assert "Bob: psst" in text and "(1 new)" in text             # the one-line preview
+    assert "Esc hide" not in text and "/ to type" not in text    # no panel
+
+
+def test_opening_the_panel_does_not_change_the_height_of_the_game(monkeypatch):
+    chat = FakeChat()
+    ui, _ = round_screen(monkeypatch, [], chat, width=100)
+    view = ui._view
+    hidden = len(ui.console.render_lines(ui._render(view), pad=False))
+    ui._cp.visible = True
+    shown = len(ui.console.render_lines(ui._render(view), pad=False))
+    assert hidden == shown
+
+
+def test_the_panel_replaces_the_preview_line_and_marks_messages_read(monkeypatch):
+    chat = FakeChat()
+    chat.incoming("one")
+    ui, _ = round_screen(monkeypatch, ["/", ESC, "r"], chat)
+    ask(ui)
+    assert chat.unread == 0 and ui._view.chat is None
+
+
+def test_the_game_keeps_updating_while_you_type(monkeypatch):
+    chat = FakeChat()
+    ui, _ = round_screen(monkeypatch, ["/", "h", "e", "y", ESC, "r"], chat)
+    drawn, calls = [], []
+    real = ui._draw
+
+    def draw(**changes):
+        if "notice" in changes:
+            drawn.append((changes["notice"].plain, ui._cp.typing))
+        return real(**changes)
+
+    ui._draw = draw
+
+    def idle():
+        calls.append(1)
+        return "Bob is choosing..." if len(calls) < 4 else "Bob has locked in"
+
+    assert ui.ask_move(idle=idle, leave_prompt="Leave?") is R
+    assert ("Bob has locked in", True) in drawn                  # the status changed *while* typing
+
+
+# ------------------------------------------------------------------ the key rules
+
+def key_state(monkeypatch, chat=None, width=100):
+    ui, _ = round_screen(monkeypatch, [], chat or FakeChat(), width=width)
+    return ui, ui._cp
+
+
+def test_slash_opens_and_starts_typing(monkeypatch):
+    ui, cp = key_state(monkeypatch)
+    assert ui._chat_key("/") is True
+    assert (cp.visible, cp.typing) == (True, True)
+
+
+def test_slash_on_an_empty_line_closes_the_panel(monkeypatch):
+    ui, cp = key_state(monkeypatch)
+    ui._chat_key("/"); ui._chat_key("/")
+    assert (cp.visible, cp.typing) == (False, False)
+
+
+def test_slash_inside_a_message_is_literal(monkeypatch):
+    ui, cp = key_state(monkeypatch)
+    for key in ("/", "1", "/", "2"):
+        ui._chat_key(key)
+    assert cp.text == "1/2" and cp.visible and cp.typing
+
+
+def test_escape_stops_typing_but_keeps_the_panel_then_hides_it(monkeypatch):
+    ui, cp = key_state(monkeypatch)
+    ui._chat_key("/"); ui._chat_key("x")
+    ui._chat_key(ESC)
+    assert (cp.visible, cp.typing, cp.text) == (True, False, "x")   # the draft is kept
+    assert ui._chat_key(ESC) is True and cp.visible is False
+    assert ui._chat_key(ESC) is False                             # nothing left for Esc to do
+
+
+def test_while_not_typing_game_keys_are_not_taken(monkeypatch):
+    ui, cp = key_state(monkeypatch)
+    ui._chat_key("/"); ui._chat_key(ESC)                          # panel up, not typing
+    for key in ("r", "p", "s", "q", "m", "1"):
+        assert ui._chat_key(key) is False
+
+
+def test_while_typing_every_key_is_taken(monkeypatch):
+    ui, cp = key_state(monkeypatch)
+    ui._chat_key("/")
+    for key in ("r", "q", "m", terminal.KEY_UP, "\u200c"):
+        assert ui._chat_key(key) is True
+
+
+def test_enter_sends_and_a_refusal_keeps_the_draft_and_explains(monkeypatch):
+    chat = FakeChat()
+    ui, cp = key_state(monkeypatch, chat)
+    ui._chat_key("/"); ui._chat_key("h"); ui._chat_key("i")
+    ui._chat_key(ENTER)
+    assert chat.sent == ["hi"] and cp.text == ""
+    chat.refuse = "Slow down."
+    ui._chat_key("x"); ui._chat_key(ENTER)
+    assert cp.text == "x" and cp.notice == "Slow down."
+    ui._chat_key("y")
+    assert cp.notice == ""                                        # cleared by the next key
+
+
+def test_slash_does_nothing_without_chat(monkeypatch):
+    ui, _ = round_screen(monkeypatch, [], chat=None)
+    assert ui._chat_active() is False and ui._panel_width() == 0
+
+
+# ------------------------------------------------------------------ what the panel shows
+
+def test_only_the_newest_ten_messages_are_candidates(monkeypatch):
+    chat = FakeChat()
+    for i in range(25):
+        chat.incoming(f"m{i:02d}")
+    ui, _ = round_screen(monkeypatch, [], chat)
+    text = panel_text(ui, 32, 30)                                  # tall: height is not the limit
+    assert "m24" in text and "m15" in text and "m14" not in text
+
+
+def test_the_panel_never_outgrows_the_game_height(monkeypatch):
+    chat = FakeChat()
+    for i in range(10):
+        chat.incoming(f"message number {i}")
+    ui, _ = round_screen(monkeypatch, [], chat)
+    rows = lines_of(panel_text(ui, 32, 12))
+    assert len(rows) == 12 and "message number 9" in "\n".join(rows)   # newest survives, oldest dropped
+    assert "message number 0" not in "\n".join(rows)
+
+
+def test_one_long_message_is_cut_to_three_rows_and_cannot_push_others_out(monkeypatch):
+    chat = FakeChat()
+    chat.incoming("first")
+    chat.incoming("word " * 60)                                    # ~300 characters
+    chat.incoming("last")
+    ui, _ = round_screen(monkeypatch, [], chat)
+    text = panel_text(ui, 30, 20)
+    assert "Bob: first" in text and "Bob: last" in text
+    assert text.count("word") < 20 and "\u2026" in text            # truncated with an ellipsis
+
+
+def test_typing_shows_the_tail_of_a_long_line_and_the_hints(monkeypatch):
+    ui, cp = key_state(monkeypatch)
+    ui._chat_key("/")
+    for ch in "0123456789" * 5:
+        ui._chat_key(ch)
+    text = panel_text(ui, 30, 14)
+    assert "> " in text and text.count("0123456789") >= 1 and "Esc stop" in text
+    ui._chat_key(ESC)
+    assert "/ to type" in panel_text(ui, 30, 14)
+
+
+def test_the_panel_title_shows_mute(monkeypatch):
+    chat = FakeChat()
+    chat.muted = True
+    ui, _ = round_screen(monkeypatch, [], chat)
+    assert "(muted)" in panel_text(ui, 32, 14)
+
+
+def test_ascii_mode_uses_ascii_borders_and_ellipsis(monkeypatch):
+    chat = FakeChat()
+    chat.incoming("word " * 60)
+    out = io.StringIO()
+    ui = GameUI(animate=False, ascii_only=True,
+                console=Console(file=out, width=100, height=30, force_terminal=False))
+    ui.set_chat(chat)
+    text = panel_text(ui, 30, 14)
+    assert "\u256d" not in text and "+" in text and "\u2026" not in text and "..." in text
+
+
+# ------------------------------------------------------------------ narrow terminals
+
+def test_a_terminal_too_narrow_for_a_panel_uses_the_full_screen_chat(monkeypatch):
+    chat = FakeChat()
+    ui, _ = round_screen(monkeypatch, ["/", "h", ENTER, "/", "r"], chat, width=70)
+    assert ui._panel_possible() is False
+    assert ask(ui) is R
+    assert chat.sent == ["h"] and ui._cp.visible is False
+
+
+def test_the_smallest_width_that_gets_a_panel(monkeypatch):
+    ui, _ = round_screen(monkeypatch, [], FakeChat(), width=75)    # 50 (arena) + 1 + 24 (panel)
+    assert ui._panel_possible() is True
+    ui2, _ = round_screen(monkeypatch, [], FakeChat(), width=74)
+    assert ui2._panel_possible() is False
+
+
+def test_the_panel_persists_into_the_next_round_screen(monkeypatch):
+    chat = FakeChat()
+    ui, _ = round_screen(monkeypatch, ["/", ESC, "r"], chat)
+    ask(ui)
+    ui.end_round()
+    fake_terminal(monkeypatch, [])
+    ui.start_round(Match(), Score(), "")
+    assert ui._cp.visible is True and ui._view.chat is None
+
+
+def test_the_title_and_scoreboard_use_shorter_wording_beside_the_panel(monkeypatch):
+    chat = FakeChat()
+    ui, out = round_screen(monkeypatch, [], chat, width=81, height=39)
+    ui._cp.visible = True
+    ui.end_round()
+    text = render_text(ui, ui._render(ui._view))
+    assert max(len(l) for l in lines_of(text)) <= 81
+    assert "Win streak" not in text and "Streak" in text            # the narrow header wording

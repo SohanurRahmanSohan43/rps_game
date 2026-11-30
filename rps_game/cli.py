@@ -13,7 +13,7 @@ from . import __version__, stats as stats_store, terminal
 from .engine import Match, Move, Score
 from . import settings as settings_store
 from .dualsetup import DualSetup
-from .net.config import mailbox_url
+from .net.config import PROTOCOL_VERSION, mailbox_url
 from .net.connect import connect_dual
 from .net.errors import Cancelled, NetError
 from .net.play import LEAVE_PROMPT, play_dual
@@ -104,7 +104,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-u", "--update", action="store_true", help="upgrade from GitHub and exit"
     )
-    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "-V", "--version", action="version",
+        # The protocol number tells builds apart that share a version string, and it must match
+        # on both machines for online play (chat arrived in protocol 2).
+        version=f"%(prog)s {__version__} (online protocol {PROTOCOL_VERSION}, with chat)",
+    )
     return parser
 
 

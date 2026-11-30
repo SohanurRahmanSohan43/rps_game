@@ -36,7 +36,7 @@ def play_dual(ui: GameUI, setup: DualSetup, connection: Connection, *,
     go to the NetworkOpponent; tests use them to stay fast."""
     chat_on = options.pop("chat_enabled", settings_store.load().chat_enabled)
     opponent = NetworkOpponent(connection, chat_enabled=chat_on, **options)
-    ui.set_chat(opponent if chat_on else None)
+    ui.set_chat(opponent if chat_on else None, disabled=not chat_on)
     ui.set_players(Seat(setup.name, setup.side), Seat(connection.opponent_name, setup.side.other))
     terms = connection.terms
     config = GameConfig(difficulty="", rounds=terms.rounds, first_to=terms.first_to, one_game=True)
