@@ -4,6 +4,7 @@ import pytest
 from rich.console import Console
 
 from rps_game import cli, menu, stats, terminal
+from rps_game.engine import Score
 from rps_game.menu import GameConfig
 from rps_game.ui import GameUI, Option
 
@@ -207,22 +208,67 @@ def test_stats_menu_toggle_persists_and_keeps_the_cursor(monkeypatch):
 
     assert settings.load().show_stats_after_game is False        # off by default
     ui, out = _rich_ui()
-    _keys(monkeypatch, [K.KEY_DOWN, K.KEY_DOWN, K.KEY_ENTER,     # toggle (3rd entry)
-                        K.KEY_ENTER,                             # cursor stayed on it: toggle back on...
+    _keys(monkeypatch, [K.KEY_DOWN, K.KEY_DOWN, K.KEY_DOWN, K.KEY_ENTER,  # toggle (4th entry)
+                        K.KEY_ENTER,                                      # cursor stayed: toggle off
                         K.KEY_ESC])
     menu.stats_menu(ui)
     assert settings.load().show_stats_after_game is False        # toggled twice
-    _keys(monkeypatch, [K.KEY_DOWN, K.KEY_DOWN, K.KEY_ENTER, K.KEY_ESC])
+    _keys(monkeypatch, [K.KEY_DOWN, K.KEY_DOWN, K.KEY_DOWN, K.KEY_ENTER, K.KEY_ESC])
     menu.stats_menu(ui)
     assert settings.load().show_stats_after_game is True
     assert "Show stats after each game: On" in out.getvalue()
 
 
-def test_stats_menu_head_to_head_is_coming_soon(monkeypatch):
+def test_stats_menu_head_to_head_opens_empty_and_rival_detail(monkeypatch):
+    ui_empty, out_empty = _rich_ui()
+    _keys(monkeypatch, [K.KEY_DOWN, K.KEY_ENTER, "x", K.KEY_ESC])
+    menu.stats_menu(ui_empty)
+    assert "No online games recorded yet." in out_empty.getvalue()
+
+    st = stats.Stats()
+    st.record_online(
+        opponent_id="b" * 32,
+        opponent_name="Bob",
+        session=Score(wins=2, losses=1),
+        moves=[],
+        game_outcome=None,
+        forfeited_by="opponent",
+        played_at="2026-11-30T10:00:00Z",
+    )
+    stats.save(st)
+
+    ui_pop, out_pop = _rich_ui()
+    _keys(monkeypatch, [K.KEY_DOWN, K.KEY_ENTER,   # Head-to-head
+                        K.KEY_ENTER,               # first rival detail
+                        "x",                       # back to rival list
+                        K.KEY_ESC,                 # back to Stats & settings
+                        K.KEY_ESC])                # back to caller
+    menu.stats_menu(ui_pop)
+    text = out_pop.getvalue()
+    assert "Head-to-head" in text
+    assert "Bob" in text
+    assert "1W-0L" in text
+
+
+def test_stats_menu_profile_shows_rank_and_achievements(monkeypatch, capsys):
+    st = stats.Stats(wins=5, matches_won=1, best_streak=5, sessions=2)
+    st.evaluate_achievements()
+    stats.save(st)
+
     ui, out = _rich_ui()
-    _keys(monkeypatch, [K.KEY_DOWN, K.KEY_ENTER, K.KEY_ESC])
+    _keys(monkeypatch, [K.KEY_DOWN, K.KEY_DOWN, K.KEY_ENTER, "x", K.KEY_ESC])  # Profile (3rd)
     menu.stats_menu(ui)
-    assert "Head-to-head is coming soon." in out.getvalue()
+    rich_text = out.getvalue()
+    assert "PROFILE" in rich_text
+    assert "Challenger" in rich_text
+    assert "First Victory" in rich_text
+
+    _feed(monkeypatch, ["2", "3", "q", "3"])    # Stats > Profile > back > Exit
+    assert cli.main(["--plain"]) == 0
+    plain_text = capsys.readouterr().out
+    assert "Profile" in plain_text
+    assert "Challenger" in plain_text
+    assert "First Victory" in plain_text
 
 
 def test_stats_menu_view_shows_lifetime_screen(monkeypatch):
@@ -237,11 +283,11 @@ def test_stats_menu_view_shows_lifetime_screen(monkeypatch):
 def test_stats_menu_reset_needs_confirmation(monkeypatch):
     stats.save(stats.Stats(wins=3))
     ui, _ = _rich_ui()
-    four = [K.KEY_DOWN] * 4                                      # Reset is the fifth entry
-    _keys(monkeypatch, [*four, K.KEY_ENTER, "n", K.KEY_ESC])
+    five = [K.KEY_DOWN] * 5                                      # Reset is the sixth entry
+    _keys(monkeypatch, [*five, K.KEY_ENTER, "n", K.KEY_ESC])
     menu.stats_menu(ui)
     assert stats.load().wins == 3                                # declined
-    _keys(monkeypatch, [*four, K.KEY_ENTER, "y", K.KEY_ESC])
+    _keys(monkeypatch, [*five, K.KEY_ENTER, "y", K.KEY_ESC])
     menu.stats_menu(ui)
     assert stats.load().wins == 0
 
@@ -258,10 +304,30 @@ def test_main_menu_stats_entry_opens_the_stats_menu(monkeypatch):
 def test_plain_stats_menu_flow(monkeypatch, capsys):
     from rps_game import settings
 
-    _feed(monkeypatch, ["2", "3", "q", "3"])    # Stats > toggle > back > Exit
+    _feed(monkeypatch, ["2", "4", "q", "3"])    # Stats > toggle > back > Exit
     assert cli.main(["--plain"]) == 0
     assert settings.load().show_stats_after_game is True
     assert "Show stats after each game: Off" in capsys.readouterr().out
+
+
+def test_plain_head_to_head_flow(monkeypatch, capsys):
+    st = stats.Stats()
+    st.record_online(
+        opponent_id="c" * 32,
+        opponent_name="Alice",
+        session=Score(wins=1, losses=2),
+        moves=[],
+        game_outcome=None,
+        forfeited_by="self",
+        played_at="2026-11-29T12:00:00Z",
+    )
+    stats.save(st)
+    _feed(monkeypatch, ["2", "2", "1", "q", "q", "3"])  # Stats > H2H > rival 1 > back > back > Exit
+    assert cli.main(["--plain"]) == 0
+    out = capsys.readouterr().out
+    assert "Head-to-head" in out
+    assert "Alice" in out
+    assert "0W-1L" in out
 
 
 def test_confirm_plain(monkeypatch):
@@ -277,12 +343,12 @@ def test_the_chat_setting_can_be_toggled_from_stats_and_settings(monkeypatch):
 
     ui, out = _rich_ui()
     assert settings.load().chat_enabled is True
-    four = [K.KEY_DOWN] * 3                                      # the chat toggle is the fourth entry
-    _keys(monkeypatch, [*four, K.KEY_ENTER, K.KEY_ESC])
+    five = [K.KEY_DOWN] * 4                                      # the chat toggle is the fifth entry
+    _keys(monkeypatch, [*five, K.KEY_ENTER, K.KEY_ESC])
     menu.stats_menu(ui)
     assert settings.load().chat_enabled is False
     assert "Chat in online games: Off" in out.getvalue()
-    _keys(monkeypatch, [*four, K.KEY_ENTER, K.KEY_ESC])
+    _keys(monkeypatch, [*five, K.KEY_ENTER, K.KEY_ESC])
     menu.stats_menu(ui)
     assert settings.load().chat_enabled is True
 

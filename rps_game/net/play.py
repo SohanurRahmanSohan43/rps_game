@@ -10,8 +10,9 @@ from __future__ import annotations
 
 from typing import Callable
 
-from .. import settings as settings_store
+from .. import settings as settings_store, stats as stats_store
 from ..dualsetup import DualSetup
+from ..engine import Outcome
 from ..menu import GameConfig
 from ..players import Seat, Side
 from ..ui import GameUI, Option
@@ -28,7 +29,7 @@ AFTER_GAME = [
 
 
 def play_dual(ui: GameUI, setup: DualSetup, connection: Connection, *,
-              run_game: Callable, **options) -> bool:
+              run_game: Callable, save: bool = True, **options) -> bool:
     """Play games against ``connection``'s other end until someone leaves.
 
     Returns True if the player pressed Ctrl-C (or input closed), meaning "quit the
@@ -43,6 +44,8 @@ def play_dual(ui: GameUI, setup: DualSetup, connection: Connection, *,
     try:
         while True:
             result = run_game(ui, config, save=False, opponent=opponent)
+            if save:
+                _record_online_result(connection, result)
             if result.interrupted:
                 return True
             if result.quit_by_player:
@@ -83,3 +86,27 @@ def _rematch(ui: GameUI, opponent: NetworkOpponent) -> bool:
         ui.message("No rematch", [str(error)], crumbs=CRUMBS)
         return False
     return True
+
+
+def _record_online_result(connection: Connection, result) -> None:
+    if result.opponent_left:
+        game_outcome: Outcome | None = Outcome.WIN
+        forfeited_by: str | None = "opponent"
+    elif result.quit_by_player or result.interrupted:
+        game_outcome = Outcome.LOSS
+        forfeited_by = "self"
+    elif result.finished is not None and result.finished.is_over:
+        game_outcome = result.finished.winner
+        forfeited_by = None
+    else:
+        return
+    st = stats_store.load()
+    st.record_online(
+        opponent_id=connection.opponent_id,
+        opponent_name=connection.opponent_name,
+        session=result.session,
+        moves=(rnd.player for rnd in result.rounds),
+        game_outcome=game_outcome,
+        forfeited_by=forfeited_by,
+    )
+    stats_store.save(st)

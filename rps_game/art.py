@@ -1,6 +1,8 @@
 """ASCII art for the hands. Right-facing is the player, left-facing the computer."""
 from __future__ import annotations
 
+from typing import Sequence
+
 from .engine import Move
 
 _FIST_RIGHT = (
@@ -86,3 +88,11 @@ FIST_RIGHT = _pad(_FIST_RIGHT)
 FIST_LEFT = _pad(_FIST_LEFT)
 HANDS_RIGHT = {move: _pad(art) for move, art in _RIGHT.items()}
 HANDS_LEFT = {move: _pad(art) for move, art in _LEFT.items()}
+
+
+def fade_hand(lines: Sequence[str]) -> tuple[str, ...]:
+    """Return a lighter ``.``-filled outline for ``--ascii`` faded hands."""
+    return tuple(
+        "".join(" " if ch == " " else "." for ch in line.ljust(WIDTH))
+        for line in lines
+    )

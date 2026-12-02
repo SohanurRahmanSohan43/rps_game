@@ -47,10 +47,14 @@ rps --update           # upgrade from GitHub
 python -m rps_game     # same as `rps`
 ```
 
-The screen is redrawn every round: fists, a countdown, the reveal, then the
-scoreboard updates and the hands are wiped for the next round. Stats are stored in
-`~/.local/share/rps-game-cli/stats.json` (platform equivalent elsewhere; override
-with `RPS_STATS_FILE`).
+The screen is redrawn every round: fists, a countdown, the reveal (the losing hand
+fades—or renders with lighter `.` outlines under `--ascii`—and a `K.O.` burst
+appears on the decisive round that ends a match), then the scoreboard updates and the
+hands are wiped for the next round. After single-player games of 8 or more rounds,
+the results screen adds **Insight**: how predictable your throws were and up to two
+strongest tells (in both rich and `--plain` modes). Stats are stored in
+`~/.local/share/rps-game-cli/stats.json` (schema v2, auto-migrated from v1 with a one-time
+backup; platform equivalent elsewhere; override with `RPS_STATS_FILE`).
 
 ### Dual Player
 
@@ -85,7 +89,9 @@ way to share a room code and passkey (a chat message is fine).
 - **Leaving is a forfeit.** Quitting (you are asked to confirm), closing the program, losing your
   connection for 30 seconds or taking more than two minutes to choose counts as a win for the other
   player.
-- Statistics for online games (head-to-head) are coming soon; they are not recorded yet.
+- Completed online games and forfeits both ways (opponent leaving, disconnecting, or cheating
+  counts as a win; quitting counts as a loss) are recorded locally into lifetime stats and up
+  to 50 head-to-head rivals keyed by install ID (unless `--no-save` is passed).
 
 **How it stays private and safe**
 
@@ -119,10 +125,12 @@ rps --mailbox ws://YOUR-HOST:4000/v1            # both players, or set $RPS_MAIL
 
 ### Stats menu
 
-`Stats & settings` in the main menu shows your lifetime results and holds the preferences:
+`Stats & settings` in the main menu holds **Your statistics** (lifetime totals across all games),
+**Head-to-head** (rival list sorted by last played, with a detail view showing games, rounds,
+streaks, and forfeits both ways), **Profile** (win-derived rank and achievements),
 **Show stats after each game** (off by default: the results screen then shows only the game
-you just played), **Chat in online games** (on by default), and **Reset statistics**. Head-to-head results against other players will
-arrive with Dual Player.
+you just played), **Chat in online games** (on by default), and **Reset statistics** (clears all
+saved stats, rivals, and backups after confirmation).
 
 Game keys: `r` / `p` / `s` (or `1` / `2` / `3`), `q` to quit. In `--plain` mode you can
 also type the full word. Set `NO_COLOR=1` to disable colour.
@@ -149,4 +157,4 @@ pytest
 integration tests start on a random local port (they never touch the public one).
 
 Layout: `net/` (protocol, session handshake, transport, connection screens) · `engine.py` (pure rules) · `strategies.py` (computer players) ·
-`ui.py` (menus, screens, input) · `menu.py` (menu flow) · `stats.py` (saved stats) · `art.py` · `terminal.py` (keyboard) · `cli.py` (entry point).
+`insight.py` (post-game readability & tells) · `ui.py` (menus, screens, input) · `menu.py` (menu flow) · `stats.py` (saved stats) · `art.py` · `terminal.py` (keyboard) · `cli.py` (entry point).

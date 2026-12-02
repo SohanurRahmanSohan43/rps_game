@@ -9,8 +9,8 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
-from . import __version__, stats as stats_store, terminal
-from .engine import Match, Move, Score
+from . import __version__, insight, stats as stats_store, terminal
+from .engine import Match, Move, Round, Score
 from . import settings as settings_store
 from .dualsetup import DualSetup
 from .net.config import PROTOCOL_VERSION, mailbox_url
@@ -188,6 +188,7 @@ class GameResult:
     opponent_left: bool = False   # the opponent quit, disconnected or cheated mid-game
     quit_by_player: bool = False  # the local player chose to leave
     end_reason: str = ""          # why an online game ended early, in words
+    rounds: tuple[Round, ...] = ()
 
 
 def _new_match(config: GameConfig) -> Match:
@@ -205,6 +206,7 @@ def run_game(ui: GameUI, config: GameConfig, *, save: bool = True,
         opponent = CpuOpponent(create_strategy(config.difficulty))
     session, matches = Score(), Score()
     history: list[Move] = []          # everything the player has thrown
+    rounds: list[Round] = []
     match = _new_match(config)
     finished: Optional[Match] = None
     interrupted = opponent_left = quit_by_player = False
@@ -238,6 +240,7 @@ def run_game(ui: GameUI, config: GameConfig, *, save: bool = True,
                 history.append(move)
 
                 rnd = match.play(move, theirs)
+                rounds.append(rnd)
                 opponent.record(rnd)
                 session.record(rnd.outcome)
                 ui.show_round(rnd, match, session)
@@ -262,11 +265,12 @@ def run_game(ui: GameUI, config: GameConfig, *, save: bool = True,
     lifetime = None
     if save:
         lifetime = stats_store.load()
-        lifetime.merge(session, matches, history)
+        habits = insight.extract_habits(rounds) if (not online and rounds) else None
+        lifetime.merge(session, matches, history, habits=habits)
         if session.rounds:
             stats_store.save(lifetime)
     return GameResult(session, matches, lifetime, finished, interrupted, opponent_left,
-                      quit_by_player, end_reason)
+                      quit_by_player, end_reason, tuple(rounds))
 
 
 def _shown_lifetime(result: GameResult):
@@ -284,7 +288,7 @@ def play_direct(args: argparse.Namespace) -> int:
     with _keys(ui):
         result = run_game(ui, config, save=not args.no_save)
     ui.goodbye(result.session, result.matches if config.best_of or config.first_to else None,
-               _shown_lifetime(result), finished=result.finished)
+               _shown_lifetime(result), finished=result.finished, rounds=result.rounds)
     return 0
 
 
@@ -300,16 +304,17 @@ def run_menu(args: argparse.Namespace) -> int:
                 if isinstance(config, DualSetup):
                     connection = connect_dual(ui, config, mailbox=mailbox_url(args.mailbox))
                     if connection is not None and play_dual(
-                            ui, config, connection, run_game=run_game):
+                            ui, config, connection, run_game=run_game, save=not args.no_save):
                         ui.farewell()                      # Ctrl-C mid-game: quit, like single player
                         return 0
                     continue
                 result = run_game(ui, config, save=not args.no_save)
                 if result.interrupted:
-                    ui.goodbye(result.session, None, _shown_lifetime(result), finished=result.finished)
+                    ui.goodbye(result.session, None, _shown_lifetime(result),
+                               finished=result.finished, rounds=result.rounds)
                     return 0
                 ui.goodbye(result.session, None, _shown_lifetime(result), finished=result.finished,
-                           title="Game over", pause=True)
+                           title="Game over", pause=True, rounds=result.rounds)
     except (KeyboardInterrupt, EOFError):
         print()
         return 0

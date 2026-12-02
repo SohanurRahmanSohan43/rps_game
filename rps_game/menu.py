@@ -58,9 +58,9 @@ def stats_menu(ui: GameUI) -> None:
         state = "On" if prefs.show_stats_after_game else "Off"
         chat_state = "On" if prefs.chat_enabled else "Off"
         options = [
-            Option("Your statistics", "view", "Lifetime results against the computer"),
-            Option("Head-to-head", "h2h", "Results against other players", enabled=False,
-                   tag="coming soon"),
+            Option("Your statistics", "view", "Lifetime results across all games"),
+            Option("Head-to-head", "h2h", "Results against other players"),
+            Option("Profile", "profile", "Your rank and achievements"),
             Option(f"Show stats after each game: {state}", "toggle",
                    "Also show your all-time totals on the results screen"),
             Option(f"Chat in online games: {chat_state}", "chat",
@@ -73,6 +73,10 @@ def stats_menu(ui: GameUI) -> None:
         index = next(i for i, o in enumerate(options) if o.value == pick)
         if pick == "view":
             ui.show_stats(stats_store.load(), wait=True)
+        elif pick == "h2h":
+            ui.show_head_to_head(stats_store.load())
+        elif pick == "profile":
+            ui.show_profile(stats_store.load())
         elif pick == "toggle":
             prefs.show_stats_after_game = not prefs.show_stats_after_game
             settings_store.save(prefs)

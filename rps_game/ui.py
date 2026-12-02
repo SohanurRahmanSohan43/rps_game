@@ -28,11 +28,12 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
-from . import art, terminal
+from . import art, insight, terminal
 from .chat import MAX_CHAT_CHARS
 from .engine import Match, Move, Outcome, Round, Score
+from .names import MAX_NAME_CELLS
 from .players import Seat, Side
-from .stats import Stats
+from .stats import RivalRecord, Stats, achievement_statuses, next_rank
 
 GAP = 10                                    # blank columns between the two hands
 MIN_ART_COLUMNS = 2 * art.WIDTH + GAP + 4   # narrower terminals get a compact layout
@@ -49,6 +50,8 @@ NARROW_GAME_COLUMNS = 62                    # below this the game screen uses sh
 CHAT_OFF_TEXT = "Chat is turned off. Turn it on under Stats & settings in the main menu."
 PLAYER_STYLE = "bold cyan"
 CPU_STYLE = "bold magenta"
+FADED_STYLE = "dim grey42"
+KO_STYLE = "bold yellow"
 QUIT_WORDS = {"q", "quit", "exit"}
 BACK_WORDS = {"q", "b", "back", "quit", "exit"}
 OUTCOME_STYLE = {
@@ -148,6 +151,9 @@ class _View:
     right_art: Sequence[str] = art.FIST_LEFT
     left_move: str = "?"
     right_move: str = "?"
+    left_fade: bool = False
+    right_fade: bool = False
+    ko: bool = False
     spread: int = 0
     lift: int = 0
     caption: Text = field(default_factory=_line)
@@ -405,8 +411,20 @@ class GameUI:
             if crumbs:
                 parts.append(_line(crumbs, "dim"))
             parts += [_line(title, "bold"), _line()]
+        max_w = max(10, self._game_width() - 2)
+        render_opts = self.console.options.update(width=self._game_width())
+        before_h = len(self.console.render_lines(Group(*parts), render_opts, pad=False))
+        max_rows = max(3, self.console.height - before_h - 6)
+        total = len(options)
+        if total > max_rows:
+            half = max_rows // 2
+            start_i = max(0, min(index - half, total - max_rows))
+            end_i = start_i + max_rows
+        else:
+            start_i, end_i = 0, total
         rows = []
-        for i, o in enumerate(options):
+        for i in range(start_i, end_i):
+            o = options[i]
             selected = i == index
             label = o.label + (f"  ({o.tag})" if o.tag else "")
             if selected:
@@ -415,12 +433,19 @@ class GameUI:
                 style = "" if o.enabled else "dim"
             rows.append(Text(("> " if selected else "  ") + label, style=style, no_wrap=True))
         parts.append(Align.center(Group(*rows)))
+        desc = (
+            self._ellipsize(options[index].description, max_w)
+            if options[index].description else ""
+        )
+        window_note = f"Showing {start_i + 1}-{end_i} of {total}" if total > max_rows else ""
+        shown_notice = notice or window_note
+        notice_style = "yellow" if notice else "dim"
         parts += [
             _line(),
-            _line(options[index].description, "dim"),
-            _line(notice, "yellow"),
+            _line(desc, "dim"),
+            _line(shown_notice, notice_style),
             _line(),
-            _line(hint, "dim"),
+            _line(self._ellipsize(hint, max_w), "dim"),
         ]
         return self._compose(parts)
 
@@ -1139,18 +1164,25 @@ class GameUI:
         narrow = self._game_width() < NARROW_GAME_COLUMNS
         title = v.title_short if narrow and v.title_short else v.title
         parts: list[RenderableType] = [_line(title, "bold"), _line()]
-        if self._art_on():
+        art_on = self._art_on()
+        caption = v.caption
+        if art_on:
             parts += self._arena(v)
         else:
             left_seat, right_seat = self._seats_by_side()
+            left_style = FADED_STYLE if v.left_fade else PLAYER_STYLE
+            right_style = FADED_STYLE if v.right_fade else CPU_STYLE
             parts.append(
                 Text.assemble(
-                    (f"{left_seat.name.upper()}: ", "bold"), (v.left_move, PLAYER_STYLE), "      ",
-                    (f"{right_seat.name.upper()}: ", "bold"), (v.right_move, CPU_STYLE),
+                    (f"{left_seat.name.upper()}: ", "bold"), (v.left_move, left_style), "      ",
+                    (f"{right_seat.name.upper()}: ", "bold"), (v.right_move, right_style),
                     justify="center",
                 )
             )
-        parts += [v.caption, _line()]
+            if v.ko and "K.O.!" not in caption.plain:
+                caption = caption.copy()
+                caption.append("  K.O.!" if caption.plain else "K.O.!", KO_STYLE)
+        parts += [caption, _line()]
         if v.board is not None:
             parts += self._scoreboard_heading(SCOREBOARD_BIG_MIN_ROWS)
             parts.append(Align.center(self._board_table(v.board)))
@@ -1168,10 +1200,21 @@ class GameUI:
             pad, (center_cells(left_seat.name.upper(), w), "bold"), " " * gap,
             (center_cells(right_seat.name.upper(), w), "bold"),
         )
-        rows = [
-            Text.assemble(pad, (l, PLAYER_STYLE), " " * gap, (r, CPU_STYLE))
-            for l, r in zip(v.left_art, v.right_art)
-        ]
+        left_art = art.fade_hand(v.left_art) if self.ascii_only and v.left_fade else v.left_art
+        right_art = art.fade_hand(v.right_art) if self.ascii_only and v.right_fade else v.right_art
+        left_style = FADED_STYLE if v.left_fade else PLAYER_STYLE
+        right_style = FADED_STYLE if v.right_fade else CPU_STYLE
+        burst = {
+            2: center_cells("\\ | /", gap),
+            3: center_cells("-- K.O. --", gap),
+            4: center_cells("/ | \\", gap),
+        }
+        rows = []
+        for idx, (l, r) in enumerate(zip(left_art, right_art)):
+            mid: str | tuple[str, str] = (
+                (burst[idx], KO_STYLE) if v.ko and idx in burst else " " * gap
+            )
+            rows.append(Text.assemble(pad, (l, left_style), mid, (r, right_style)))
         rows = [_line()] * v.lift + rows + [_line()] * (1 - v.lift)
         rule = Rule(characters="=", style="dim")
         return [header, rule, *rows, rule]
@@ -1253,9 +1296,21 @@ class GameUI:
         left_move, right_move = (
             (you_move, opp_move) if self.you.side is Side.LEFT else (opp_move, you_move)
         )
+        if rnd.outcome is Outcome.LOSS:
+            left_fade = self.you.side is Side.LEFT
+            right_fade = self.you.side is Side.RIGHT
+        elif rnd.outcome is Outcome.WIN:
+            left_fade = self.you.side is Side.RIGHT
+            right_fade = self.you.side is Side.LEFT
+        else:
+            left_fade = False
+            right_fade = False
+        ko = match.is_over and match.winner is not Outcome.DRAW
         self._draw(
             left_art=left_art, right_art=right_art,
             left_move=left_move, right_move=right_move,
+            left_fade=left_fade, right_fade=right_fade,
+            ko=ko,
             spread=0, lift=0,
             caption=_line(verdict, OUTCOME_STYLE[rnd.outcome]),
             prompt=_line(f"You played {rnd.player}. {self.opponent.name} played {rnd.opponent}."),
@@ -1278,7 +1333,11 @@ class GameUI:
 
     def _animate_countdown(self) -> None:
         art_on = self._art_on()
-        blank = dict(caption=_line(), prompt=_line(), notice=_line(), left_move="?", right_move="?")
+        blank = dict(
+            caption=_line(), prompt=_line(), notice=_line(),
+            left_move="?", right_move="?",
+            left_fade=False, right_fade=False, ko=False,
+        )
         fist_l, fist_r = self._hands(None, None)
         if art_on:
             for spread in range(self._max_spread(), -1, -1):      # fists close in
@@ -1335,7 +1394,8 @@ class GameUI:
         return (f"{label}: Wins {s.wins}, Losses {s.losses}, Draws {s.draws}, "
                 f"Rounds {s.rounds}, Win rate {s.win_rate:.0%}, Best streak {s.best_streak}")
 
-    def _results_header(self, session, matches, lifetime, finished):
+    def _results_header(self, session, matches, lifetime, finished,
+                        insight: Sequence[str] = ()):
         """(rich parts, plain lines) describing a finished game; no title."""
         match_line = None
         if matches is not None and matches.rounds:
@@ -1361,6 +1421,11 @@ class GameUI:
                 plain.append(self._stats_line("All time", lifetime))
         else:
             rich.append(_line("No rounds played this time.", "dim"))
+        if insight:
+            rich.append(_line())
+            rich.extend(_line(line, "dim") for line in insight)
+            plain.append("")
+            plain.extend(insight)
         return rich, plain
 
     def results_menu(self, title: str, session: Score, finished: Optional[Match],
@@ -1388,11 +1453,16 @@ class GameUI:
         title: str = "Thanks for playing!",
         finished: Optional[Match] = None,
         pause: bool = False,
+        rounds: Sequence[Round] = (),
     ) -> None:
         """Results screen: a centred scoreboard. With ``pause`` it waits for a
         key (used when returning to the menu); otherwise it stays on screen."""
         self.end_round()
-        rich, plain = self._results_header(session, matches, lifetime, finished)
+        report = insight.analyze(rounds) if rounds else None
+        rich, plain = self._results_header(
+            session, matches, lifetime, finished,
+            insight=report.lines() if report else (),
+        )
         if self.plain:
             self._say()
             self._say(title, "bold")
@@ -1441,6 +1511,138 @@ class GameUI:
         for part in parts:
             self.console.print(part)
         self._say()
+
+    def show_head_to_head(self, stats: Stats) -> None:
+        """Show online rivals sorted by recency, with a drill-down detail screen."""
+        if not stats.rivals:
+            if self._interactive():
+                self._stats_screen([
+                    _line("HEAD-TO-HEAD", "bold"),
+                    _line(),
+                    _line("No online games recorded yet.", "dim"),
+                    _line("Play a Dual Player match to start tracking rivals!", "dim"),
+                ])
+            else:
+                self._say("Head-to-head", "bold")
+                self._say("No online games recorded yet.")
+            return
+        options: list[Option] = []
+        for opp_id, rival in stats.sorted_rivals():
+            padded = set_cell_size(self._ellipsize(rival.name, MAX_NAME_CELLS), MAX_NAME_CELLS)
+            record = f"{rival.games_won}W-{rival.games_lost}L"
+            if rival.games_drawn:
+                record += f"-{rival.games_drawn}D"
+            played = rival.last_played[:10] if rival.last_played else "-"
+            label = f"{padded}  {record}  {played}"
+            desc = f"Games: {rival.games_played} ({record})   Rounds: {rival.rounds}"
+            options.append(Option(label, opp_id, desc))
+        index = 0
+        while True:
+            picked = self.choose(
+                "Head-to-head",
+                options,
+                crumbs="Main menu > Stats & settings",
+                start=index,
+            )
+            if picked is None:
+                return
+            index = next(i for i, o in enumerate(options) if o.value == picked)
+            self._show_rival_detail(stats.rivals[picked])
+
+    def _show_rival_detail(self, rival: RivalRecord) -> None:
+        games_total = rival.games_played
+        rounds_total = rival.rounds
+        game_rate = rival.win_rate
+        round_rate = rival.rounds_won / rounds_total if rounds_total else 0.0
+        played = rival.last_played[:10] if rival.last_played else "unknown"
+        if not self._interactive():
+            self._say()
+            self._say(f"Head-to-head: {rival.name}", "bold")
+            self._say(
+                f"Games: Won {rival.games_won}, Lost {rival.games_lost}, "
+                f"Drawn {rival.games_drawn}, Total {games_total}, Win rate {game_rate:.0%}"
+            )
+            self._say(
+                f"Rounds: Won {rival.rounds_won}, Lost {rival.rounds_lost}, "
+                f"Drawn {rival.rounds_drawn}, Total {rounds_total}, Win rate {round_rate:.0%}"
+            )
+            self._say(f"Current streak: {rival.streak}   Best streak: {rival.best_streak}")
+            self._say(f"Forfeits - they left: {rival.left_on_me}   you left: {rival.i_left}")
+            self._say(f"Last played: {played}")
+            return
+        table = Table(box=self._box(), header_style="bold", expand=False)
+        table.add_column("")
+        table.add_column("Won", style="green", justify="right")
+        table.add_column("Lost", style="red", justify="right")
+        table.add_column("Drawn", style="yellow", justify="right")
+        table.add_column("Total", justify="right")
+        table.add_column("Win rate", justify="right")
+        table.add_row(
+            "Games", str(rival.games_won), str(rival.games_lost),
+            str(rival.games_drawn), str(games_total), f"{game_rate:.0%}",
+        )
+        table.add_row(
+            "Rounds", str(rival.rounds_won), str(rival.rounds_lost),
+            str(rival.rounds_drawn), str(rounds_total), f"{round_rate:.0%}",
+        )
+        sep = "-" if self.ascii_only else "\u2014"
+        parts: list[RenderableType] = [
+            _line(f"HEAD-TO-HEAD: {rival.name}", "bold"),
+            _line(),
+            Align.center(table),
+            _line(),
+            _line(f"Current streak: {rival.streak}   Best streak: {rival.best_streak}"),
+            _line(f"Forfeits {sep} they left: {rival.left_on_me}   you left: {rival.i_left}"),
+            _line(f"Last played: {played}", "dim"),
+        ]
+        self._stats_screen(parts)
+
+    def show_profile(self, stats: Stats) -> None:
+        """Display win-derived rank and achievements."""
+        rank = stats.rank
+        nxt = next_rank(stats.wins)
+        statuses = achievement_statuses(stats)
+        unlocked_count = sum(1 for a in statuses if a.unlocked)
+        if not self._interactive():
+            self._say()
+            self._say("Profile", "bold")
+            self._say(f"Rank: {rank} (Wins: {stats.wins})")
+            if nxt is not None:
+                self._say(f"Next rank: {nxt[0]} ({_plural(nxt[1], 'more win')})")
+            self._say(
+                f"Matches won: {stats.matches_won}   lost: {stats.matches_lost}   "
+                f"Best streak: {stats.best_streak}   Rivals: {len(stats.rivals)}"
+            )
+            self._say(f"Achievements: {unlocked_count}/{len(statuses)}")
+            for a in statuses:
+                mark = "[x]" if a.unlocked else "[ ]"
+                self._say(f"  {mark} {a.title} - {a.description}")
+            return
+        next_txt = f"   Next: {nxt[0]} ({_plural(nxt[1], 'win')})" if nxt is not None else ""
+        rank_line = f"Rank: {rank} ({_plural(stats.wins, 'win')}){next_txt}"
+        summary_line = (
+            f"Achievements: {unlocked_count}/{len(statuses)}   "
+            f"Best streak: {stats.best_streak}   Rivals: {len(stats.rivals)}"
+        )
+        table = Table(box=self._box(), header_style="bold", expand=False)
+        table.add_column("", justify="center")
+        table.add_column("Achievement")
+        table.add_column("Condition")
+        for a in statuses:
+            if self.ascii_only:
+                mark = "[x]" if a.unlocked else "[ ]"
+            else:
+                mark = "\u2713" if a.unlocked else "-"
+            row_style = "green" if a.unlocked else "dim"
+            table.add_row(Text(mark), Text(a.title), Text(a.description), style=row_style)
+        parts: list[RenderableType] = [
+            _line("PROFILE", "bold"),
+            _line(rank_line, "bold cyan"),
+            _line(summary_line, "dim"),
+            _line(),
+            Align.center(table),
+        ]
+        self._stats_screen(parts)
 
     def _stats_screen(self, parts: list[RenderableType]) -> None:
         self._clear()
